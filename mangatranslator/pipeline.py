@@ -1,10 +1,10 @@
 """Çeviri kuyruğu: 1) yerel OCR 2) metinleri toplu çeviri (az istek) 3) silme + dizgi.
 Her aşamanın sonucu sayfa bazlı diske yazılır; durdurup kaldığı yerden devam edilebilir."""
-import json, os, re, threading, time
+import json, os, queue, re, threading, time
 import numpy as np
 from . import source, export, ocr
 from .chapters import effective, fmt_num, sort_chapters, label as ch_label
-from .gemini import Gemini, GeminiError, GeminiTimeout, Stopped
+from .gemini import Gemini, GeminiBusy, GeminiError, GeminiTimeout, Stopped, make_client
 from .render import render_page
 
 
@@ -26,7 +26,7 @@ def save_jpg(path, img, q):
 
 def pending(r):
     """Henüz çevrilmemiş (ve 'çevirme' işaretlenmemiş) bölge."""
-    return not str(r.get("tr", "")).strip() and not r.get("skip")
+    return not str(r.get("tr", "")).strip() and not r.get("skip") and not r.get("credit")
 
 
 def relevant_terms(glossary, texts):
@@ -74,16 +74,7 @@ def fallback_note(a):
 class Pipeline:
     def __init__(self, project, cfg, api_key, stop, log=print, progress=lambda *a: None, client=None):
         self.p, self.cfg, self.stop, self.log, self.progress = project, cfg, stop, log, progress
-        self.client = client or Gemini(
-            api_key,
-            cfg["model"],
-            cfg.get("rpm", 10),
-            stop,
-            log,
-            thinking_level=cfg.get("thinking_level", "medium"),
-            translation_style=cfg.get("translation_style", "natural"),
-            custom_prompt=cfg.get("custom_prompt", ""),
-        )
+        self.client = client or make_client(cfg, api_key, stop, log)
         kind = cfg.get("inpaint", "opencv")
         if kind != "opencv":
             from . import models
@@ -129,7 +120,7 @@ class Pipeline:
                 break
             except GeminiError as e:       # kalıcı hata (anahtar/model/kota): kuyruğu durdur
                 self.p.update_chapter(ch["id"], status="hata")
-                self.log(f"KRİTİK HATA: {e}")
+                self.log(f"{'DURDU' if isinstance(e, GeminiBusy) else 'KRİTİK HATA'}: {e}")
                 raise
             base += ch["n_pages"]
         return not self.stop.is_set()
@@ -192,18 +183,38 @@ class Pipeline:
         self.log(f"Tamamlandı: {n_done} sayfa yeniden çizildi.")
         return True
 
-    def _translate_split(self, todo, gl, ctx, free):
-        """Yanıt zaman aşımına uğrarsa paketi ikiye bölüp parça parça çevirir (takılı kalmaz)."""
+    def _backfill_credits(self, ch, i, path, jpg, cfg):
+        """Eski kodla taranmış sayfada künye satırı (balon dışı küçük yazı) kayıtta yoktur: sayfa bir kez
+        yalnızca RapidOCR ile okunup künye bölgeleri eklenir; bulunursa sayfa yeniden çizilir."""
         try:
-            return self.client.translate_texts(todo, gl, ctx, free_ids=free)
-        except GeminiTimeout:
-            if len(todo) < 8:
-                raise
-            half = len(todo) // 2
-            self.log(f"  ! Yanıt gecikti; {len(todo)} metin iki parçaya bölünüp yeniden gönderiliyor...")
-            o1, t1, s1 = self._translate_split(todo[:half], gl, ctx, free)
-            o2, t2, s2 = self._translate_split(todo[half:], gl, ctx, free)
-            return {**o1, **o2}, list(t1) + list(t2), s2 or s1
+            a = json.loads(path.read_text(encoding="utf-8"))
+            if a.get("credits_v") or a.get("color_skipped"):
+                return
+            from . import credits, models
+            img = source.load_page(ch, i, cfg.get("render_long_side", 2200))
+            rgb = np.asarray(img.convert("RGB"))
+            H, W = rgb.shape[:2]
+            regs = a.get("regions", [])
+            credits.mark(regs)
+            new = credits.regions_from_lines(models.rapid_lines(rgb) or [], W, H, regs)
+            regs += new
+            a["regions"], a["credits_v"] = regs, 1
+            save_json(path, a)
+            if new or any(r.get("credit") for r in regs):
+                self.log(f"  • Sayfa {i + 1}: künye bulundu, silinecek.")
+                if jpg.exists():
+                    jpg.unlink()
+        except Exception as e:
+            self.log(f"  ! Sayfa {i + 1}: künye taraması yapılamadı ({e.__class__.__name__}: {e})")
+
+    def _translate_split(self, todo, gl, ctx, free):
+        """Paketi tek istekte çevirir. Kullanıcı isteği: yanıt gecikse de paket ikiye bölünmez
+        (her parça ayrı istek harcar); hata olursa o paket atlanır, sonraki çalıştırmada yeniden denenir."""
+        links = getattr(self, "_links", {})
+        bub = {k: links[k] for k, _ in todo if k in links}
+        if bub:
+            return self.client.translate_texts(todo, gl, ctx, free_ids=free, bubbles=bub)
+        return self.client.translate_texts(todo, gl, ctx, free_ids=free)
 
     def translate_regions(self, regions_by_page, ctx=()):
         """regions_by_page: [(sayfa_no, [bölge, ...])]. Bekleyen bölgeleri çevirir, sonuçları bölgelere yazar.
@@ -221,6 +232,8 @@ class Pipeline:
                     ref[key] = (i, r)
         if not items:
             return set(), 0, ""
+        # İkili balonun parçaları (ocr: aynı "link") Gemini'ye aynı balonun devamı olarak bildirilir
+        self._links = {key: f"{i}_{r['link']}" for key, (i, r) in ref.items() if r.get("link") is not None}
         glossary = [(a, b) for a, b, _ in self.p.glossary()]
         changed, summary, todo = set(), "", items
         for attempt in range(2):
@@ -234,6 +247,11 @@ class Pipeline:
             for key, txt in todo:
                 i, r = ref[key]
                 if key in out:
+                    try:
+                        from .typeset import fix_typos
+                        out[key] = fix_typos(out[key]) if out[key] else out[key]
+                    except Exception:
+                        pass
                     r["tr"] = out[key]
                     r["skip"] = not out[key]
                     r.pop("missing", None)
@@ -249,7 +267,34 @@ class Pipeline:
             i, r = ref[key]
             r["missing"] = True
             changed.add(i)
+        if self.cfg.get("proofread", False):
+            self._proofread(ref, glossary, list(ctx)[-3:])
         return changed, len(todo), summary
+
+    def _proofread_split(self, items, gl, ctx):
+        return self.client.proofread(items, gl, ctx)      # bölünmeden tek istek
+
+    def _proofread(self, ref, glossary, ctx):
+        """İkinci tur: çevirileri İngilizceleriyle birlikte yeniden gönderip yalnızca hatalı olanları düzelttirir
+        (yanlış kişi/özne, eksik ya da eklenmiş anlam, uydurma kelime, yazım). Hata olursa ilk çeviri kalır."""
+        items = [(key, r.get("src", ""), r["tr"]) for key, (i, r) in ref.items() if r.get("tr") and not r.get("missing")]
+        if not items:
+            return
+        self.log(f"  Çeviri kontrol ediliyor ({len(items)} metin)...")
+        try:
+            fixes = self._proofread_split(items, relevant_terms(glossary, [t for _, t, _ in items]), ctx)
+        except GeminiError as e:
+            self.log(f"  ! Çeviri kontrolü yapılamadı, ilk çeviri kullanılıyor ({e}).")
+            return
+        n = 0
+        for key, tr in fixes.items():
+            i, r = ref[key]
+            if tr and tr != r.get("tr"):
+                if n < 40:
+                    self.log(f"    düzeltildi: {r['tr']}  →  {tr}")
+                r["tr"] = tr
+                n += 1
+        self.log(f"  Kontrol bitti: {n} çeviri düzeltildi." if n else "  Kontrol bitti: düzeltme gerekmedi.")
 
     def _start_text_masks(self, ch, n, failed, js, jp):
         """Çizilecek sayfaların yazı maskelerini ayrı iş parçacığında hesaplar (sonuç önbelleğe yazılır)."""
@@ -287,6 +332,98 @@ class Pipeline:
         t.start()
         return t, state
 
+    def _prefetch_pages(self, ch, indices, side):
+        """Sonraki sayfayı arka planda diskten okuyup boyutlandırır; CPU/ONNX mevcut sayfayı işlerken I/O bekletmez."""
+        if not indices:
+            return
+        q = queue.Queue(maxsize=2)
+        stop_pf = threading.Event()
+
+        def loader():
+            for idx in indices:
+                if self.stop.is_set() or stop_pf.is_set():
+                    break
+                try:
+                    item = (idx, source.load_page(ch, idx, side), None)
+                except Exception as e:
+                    item = (idx, None, e)
+                while not (self.stop.is_set() or stop_pf.is_set()):
+                    try:
+                        q.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+            # Bitiş işareti: okuyan taraf gitmişse (kuyruk dolu) iş parçacığı sonsuza dek beklemesin
+            while not stop_pf.is_set():
+                try:
+                    q.put(None, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+        threading.Thread(target=loader, name="sayfa-onyukleme", daemon=True).start()
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            stop_pf.set()
+        # Yükleyici "Durdur" yüzünden erken bittiyse döngü sessizce bitmesin (yarım bölüm dışa aktarılmasın)
+        if self.stop.is_set():
+            raise Stopped()
+
+    def _start_stage3_prep(self, ch, n, failed, js, jp):
+        """Aşama 2'de bulut çevirisi (Antigravity/Gemini) yanıtı beklenirken boşta duran yerel CPU'yu değerlendirir:
+        silme modelini belleğe yükler ve balonsuz metin içeren sayfaların satır maskesini önceden hazırlar."""
+        stop_prep = threading.Event()
+        side = self.cfg.get("render_long_side", 2200)
+        inp_kind = self.cfg.get("inpaint", "opencv")
+        want_zones = bool(self.cfg.get("erase_nearby", True)) and not bool(self.cfg.get("text_detector_model", False))
+
+        def work():
+            if os.name == "nt":
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetThreadPriority(ctypes.windll.kernel32.GetCurrentThread(), -1)
+                except Exception:
+                    pass
+            # Bulut/Antigravity CLI alt sürecinin ilk açılışı CPU'da sıkışmasın diye kısa başlangıç gecikmesi
+            if stop_prep.wait(2.5) or self.stop.is_set():
+                return
+            from . import models
+            if inp_kind != "opencv":
+                try:
+                    models.get_inpaint_session(inp_kind)
+                except Exception:
+                    pass
+            if not want_zones:
+                return
+            for i in range(n):
+                if self.stop.is_set() or stop_prep.is_set():
+                    return
+                if i in failed or not js(i).exists():
+                    continue
+                try:
+                    a = json.loads(js(i).read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                regs = a.get("regions", [])
+                if not any(not r.get("bubble") and not r.get("credit") and not r.get("skip") for r in regs):
+                    continue
+                try:
+                    img = source.load_page(ch, i, side)
+                    models.line_mask(np.asarray(img.convert("RGB")))
+                except Exception:
+                    pass
+                if stop_prep.wait(0.15):
+                    return
+
+        t = threading.Thread(target=work, name="asama3-onhazirlik", daemon=True)
+        t.start()
+        return stop_prep, t
+
     def process(self, ch, base, total):
         """1) yerel OCR (API yok) 2) metinleri toplu çevir (az istek) 3) çiz."""
         p, cfg = self.p, self.cfg
@@ -301,27 +438,41 @@ class Pipeline:
         js = lambda i: wd / f"p{i:04d}.json"
         jp = lambda i: wd / f"p{i:04d}.jpg"
         prog = lambda k, txt: self.progress(base + int(n * k / 3), total, f"{label} — {txt}")
+        side = cfg.get("render_long_side", 2200)
 
         self.log(f"[{label}] Çeviri başlatıldı ({n} sayfa). Aşama 1/3: Yerel OCR metin taraması...")
 
-        # 1) OCR
+        # 1) OCR (sonraki sayfa arka planda ön-yüklemeli)
+        ocr_todo = []
         for i in range(n):
             if self.stop.is_set():
                 raise Stopped()
             if js(i).exists():
-                continue
+                if cfg.get("remove_credits", True):
+                    self._backfill_credits(ch, i, js(i), jp(i), cfg)
+            else:
+                ocr_todo.append(i)
+
+        for i, img, load_err in (self._prefetch_pages(ch, ocr_todo, side) if ocr_todo else ()):
+            if self.stop.is_set():
+                raise Stopped()
             prog(i / max(1, n), f"[1/3 OCR] Sayfa {i + 1}/{n} taranıyor (metinler ve balonlar bulunuyor)...")
             try:
-                img = source.load_page(ch, i, cfg.get("render_long_side", 2200))
+                if load_err is not None:
+                    raise load_err
                 if ocr.is_skipped_color_page(img):
                     save_json(js(i), dict(summary="", new_terms=[], regions=[], eco=True, color_skipped=True))
                     self.log(f"  • Sayfa {i + 1}/{n}: renkli sayfa, şimdilik çevrilmiyor (orijinal haliyle kalır).")
                     continue
                 self.log(f"  … Sayfa {i + 1}/{n}: OCR çalışıyor (ilk sayfada modeller yüklenir, 1-2 dk sürebilir)...")
+                ocr.TEXT_DET = bool(cfg.get("text_detector_model", False))   # kaçan yazılar yazı bulucuyla aranır
                 regs = ocr.detect(img, cfg.get("tesseract_path", ""), cfg.get("rtl", True), cfg.get("ocr_engine", "auto"))
                 if cfg.get("text_snap", True):
                     snap_regions(img, regs)
-                save_json(js(i), dict(summary="", new_terms=[], regions=regs, eco=True,
+                if cfg.get("remove_credits", True):
+                    from . import credits
+                    credits.mark(regs)          # çevirmen/harflendirici künyesi: Gemini'ye gitmez, yalnızca silinir
+                save_json(js(i), dict(summary="", new_terms=[], regions=regs, eco=True, credits_v=1,
                                          dropped=list(ocr.last_dropped)))
                 self.log(f"  • Sayfa {i + 1}/{n}: OCR tamamlandı ({len(regs)} metin bölgesi bulundu).")
                 if not getattr(self, "_ocr_named", False):
@@ -339,8 +490,9 @@ class Pipeline:
             if self.stop.is_set():
                 raise Stopped()
 
-        # Yazı bulucu, Gemini yanıtı beklenirken arka planda sayfaları hazırlar (3. aşama beklemez)
+        # Yazı bulucu ve 3. aşama ön-hazırlığı, çeviri yanıtı beklenirken arka planda sayfaları hazırlar
         pre = self._start_text_masks(ch, n, failed, js, jp)
+        prep_stop, _prep_thr = self._start_stage3_prep(ch, n, failed, js, jp)
 
         # 2) Toplu çeviri
         pend = []
@@ -351,7 +503,9 @@ class Pipeline:
             if any(pending(r) for r in a["regions"]):
                 pend.append((i, a))
 
-        limit, ctx, batches, cur, cnt = int(cfg.get("eco_batch", 60)), [], [], [], 0
+        limit, ctx, batches, cur, cnt = int(cfg.get("eco_batch", 0) or 0), [], [], [], 0
+        if limit <= 0:
+            limit = 10 ** 9     # 0 = sınırsız: bölümün tamamı tek istekte
         for i, a in pend:
             k = sum(1 for r in a["regions"] if pending(r))
             if cur and cnt + k > limit:
@@ -362,8 +516,9 @@ class Pipeline:
         if cur:
             batches.append(cur)
 
+        pname = getattr(self.client, "provider_label", "Gemini")
         if batches:
-            self.log(f"[{label}] Aşama 2/3: Metinler Gemini'ye gönderiliyor ({len(batches)} paket)...")
+            self.log(f"[{label}] Aşama 2/3: Metinler {pname} üzerinden çevriliyor ({len(batches)} paket)...")
         else:
             self.log(f"[{label}] Aşama 2/3: Çevrilecek yeni metin yok, çizime geçiliyor.")
 
@@ -372,8 +527,8 @@ class Pipeline:
                 raise Stopped()
             n_items = sum(1 for _, a in batch for r in a["regions"] if pending(r))
             p_start, p_end = batch[0][0] + 1, batch[-1][0] + 1
-            prog(1 + bi / max(1, len(batches)), f"[2/3 Gemini Çeviri] Paket {bi + 1}/{len(batches)} (Sayfa {p_start}-{p_end}, {n_items} balon) çevriliyor...")
-            self.log(f"  • Paket {bi + 1}/{len(batches)} (Sayfa {p_start}-{p_end}, {n_items} metin) Gemini'de çevriliyor...")
+            prog(1 + bi / max(1, len(batches)), f"[2/3 {pname} Çeviri] Paket {bi + 1}/{len(batches)} (Sayfa {p_start}-{p_end}, {n_items} balon) çevriliyor...")
+            self.log(f"  • Paket {bi + 1}/{len(batches)} (Sayfa {p_start}-{p_end}, {n_items} metin) {pname}'de çevriliyor...")
             try:
                 changed, n_miss, summ = self.translate_regions([(i, a["regions"]) for i, a in batch], ctx)
             except GeminiError as e:
@@ -392,7 +547,8 @@ class Pipeline:
                 if i in changed and jp(i).exists():
                     jp(i).unlink()          # yeni çeviri geldi: sayfa yeniden çizilsin
 
-        # 3) Çizim (Temizleme + Dizgi)
+        # 3) Çizim (Temizleme + Dizgi — sonraki sayfa ön-yüklemeli)
+        prep_stop.set()
         self.log(f"[{label}] Aşama 3/3: Orijinal yazılar siliniyor ve Türkçe metinler yerleştiriliyor...")
         if pre is not None and pre[0].is_alive():
             self.log(f"  … Yazı bulucu sayfaları hazırlıyor ({pre[1][0]}/{pre[1][1]})...")
@@ -404,21 +560,21 @@ class Pipeline:
                 if pre[1][0] != shown:
                     shown = pre[1][0]
                     prog(2, f"[3/3] Yazı bulucu: sayfa {shown}/{pre[1][1]} hazırlandı...")
-        for i in range(n):
+        render_todo = [i for i in range(n) if i not in failed and not jp(i).exists() and js(i).exists()]
+        for i, img, load_err in (self._prefetch_pages(ch, render_todo, side) if render_todo else ()):
             if self.stop.is_set():
                 raise Stopped()
-            if i in failed or jp(i).exists() or not js(i).exists():
-                continue
             prog(2 + i / max(1, n), f"[3/3 Temizleme ve Dizgi] Sayfa {i + 1}/{n}: Yazılar siliniyor ve Türkçe yerleştiriliyor...")
             try:
+                if load_err is not None:
+                    raise load_err
                 a = json.loads(js(i).read_text(encoding="utf-8"))
-                img = source.load_page(ch, i, cfg.get("render_long_side", 2200))
                 t0 = time.time()
                 out = render_page(img, a, cfg, self.stop)
                 note = fallback_note(a)
                 save_json(js(i), a)
                 save_jpg(jp(i), out, int(cfg.get("jpeg_quality", 90)))
-                self.log(f"  • Sayfa {i + 1}/{n} çizildi ({time.time() - t0:.0f} sn).")
+                self.log(f"  • Sayfa {i + 1}/{n} çizildi ({time.time() - t0:.1f} sn).")
                 if note:
                     self.log(f"  ! Sayfa {i + 1}: {note}")
             except Stopped:
@@ -427,6 +583,15 @@ class Pipeline:
                 failed.add(i)
                 self.log(f"  ! Sayfa {i + 1} çizim hatası: {e}")
 
+        try:
+            from . import models as _m
+            _ik = cfg.get("inpaint", "opencv")
+            if _m._inp_sessions.get(_ik) and hasattr(_m, "inpaint_device"):
+                self.log(f"  (Yazı silme modeli: {_m.inpaint_device(_ik)})")
+        except Exception:
+            pass
+        if cfg.get("visual_qa", False):
+            self._visual_qa_chapter(ch, wd, n, failed, label, base, total)
         if cfg.get("auto_export", True):
             prog(3, "Çıktı PDF/CBZ dosyası hazırlanıyor...")
             self.log(f"[{label}] PDF/CBZ çıktısı oluşturuluyor...")
@@ -435,3 +600,197 @@ class Pipeline:
         extra = f", {missing} balon çevrilemedi" if missing else ""
         self.log(f"[{label}] Bölüm tamamlandı ({done}/{n} sayfa{extra}).")
         self.progress(base + n, total, f"{label} — Tamamlandı ({done}/{n} sayfa)")
+
+    def _visual_qa_chapter(self, ch, wd, n, failed, label, base=0, total=None, rounds=None):
+        """Üretilmiş sayfaları orijinal sayfalarla Antigravity üzerinden karşılaştırır; hata varsa düzeltip yeniden çizer."""
+        from PIL import Image
+        from .agent_qa import AntigravityVisualQA
+
+        cfg = self.cfg
+        qa = AntigravityVisualQA(cfg, self.stop, self.log)
+        max_rounds = int(rounds if rounds is not None else cfg.get("visual_qa_rounds", 1) or 1)
+        side = cfg.get("render_long_side", 2200)
+        glossary = [(a, b) for a, b, _ in self.p.glossary()]
+        tot = total or max(1, n)
+        js = lambda i: wd / f"p{i:04d}.json"
+        jp = lambda i: wd / f"p{i:04d}.jpg"
+
+        pages = []
+        for i in range(n):
+            if i in failed or not js(i).exists() or not jp(i).exists():
+                continue
+            try:
+                a = json.loads(js(i).read_text(encoding="utf-8"))
+                if a.get("color_skipped"):
+                    continue
+                pages.append(i)
+            except Exception:
+                continue
+
+        if not pages:
+            self.log(f"[{label}] Görsel denetim için uygun sayfa bulunamadı.")
+            return 0
+
+        self.log(f"[{label}] Antigravity görsel denetim başlatıldı ({len(pages)} sayfa, en fazla {max_rounds} tur)...")
+        fixed_pages = 0
+        for idx_pos, i in enumerate(pages):
+            if self.stop.is_set():
+                raise Stopped()
+            self.progress(base + idx_pos, tot, f"{label} — [Görsel Denetim] Sayfa {i + 1}/{n} orijinalle karşılaştırılıyor...")
+            try:
+                a = json.loads(js(i).read_text(encoding="utf-8"))
+                orig = source.load_page(ch, i, side)
+                with Image.open(jp(i)) as im:
+                    rend = im.convert("RGB")
+                t0 = time.time()
+                out, n_ch, notes = qa.review_and_fix_page(
+                    orig, rend, a, i + 1, glossary=glossary, max_rounds=max_rounds
+                )
+                dt = time.time() - t0
+                if n_ch > 0:
+                    note_fb = fallback_note(a)
+                    save_json(js(i), a)
+                    save_jpg(jp(i), out, int(cfg.get("jpeg_quality", 90)))
+                    fixed_pages += 1
+                    self.log(f"  ✔ Sayfa {i + 1}/{n}: {n_ch} düzeltme uygulandı ve yeniden çizildi ({dt:.1f} sn).")
+                    for nt in notes[:10]:
+                        self.log(f"      • {nt}")
+                    if note_fb:
+                        self.log(f"      ! {note_fb}")
+                else:
+                    msg = notes[0] if notes else "sorun bulunmadı"
+                    self.log(f"  • Sayfa {i + 1}/{n}: temiz ({msg}, {dt:.1f} sn).")
+            except Stopped:
+                raise
+            except GeminiError as e:
+                if e.permanent:
+                    raise
+                self.log(f"  ! Sayfa {i + 1}/{n} görsel denetim atlandı: {e}")
+            except Exception as e:
+                self.log(f"  ! Sayfa {i + 1}/{n} görsel denetim hatası: {e}")
+
+        self.log(f"[{label}] Görsel denetim tamamlandı: {fixed_pages}/{len(pages)} sayfada düzeltme yapıldı.")
+        self.p.update_chapter(ch["id"], qa_at=int(time.time()))   # bölüm listesinde "Denetlendi" gösterilir
+        return fixed_pages
+
+    def targeted_fix(self, chapter_id, items):
+        """Kullanıcının yazdığı sayfa + sorun listesini düzeltir. Yalnızca o sayfalar Antigravity'ye gösterilir,
+        yalnızca anlatılan soruna bakılır ve yalnızca o sayfalar yeniden çizilir.
+        items: [(sayfa_indeksi (0'dan), sorun_metni), ...]. Aynı sayfadaki birden fazla sorun tek seferde gönderilir."""
+        from PIL import Image
+        from .agent_qa import AntigravityVisualQA
+
+        cfg = self.cfg
+        ch = self.p.chapter(chapter_id)
+        wd = self.p.work_dir(chapter_id)
+        n = ch["n_pages"]
+        label = f"{ch_label(ch)} {fmt_num(effective(ch))}"
+        side = cfg.get("render_long_side", 2200)
+        glossary = [(a, b) for a, b, _ in self.p.glossary()]
+        qa = AntigravityVisualQA(cfg, self.stop, self.log)
+
+        by_page = {}
+        for i, txt in items:
+            txt = str(txt or "").strip()
+            if txt:
+                by_page.setdefault(int(i), []).append(txt)
+        pages = sorted(by_page)
+        if not pages:
+            self.log(f"[{label}] Düzeltilecek sayfa yok.")
+            return 0
+
+        self.log(f"[{label}] Hedefli düzeltme başladı ({len(pages)} sayfa: "
+                 + ", ".join(str(i + 1) for i in pages) + ").")
+        fixed = 0
+        for pos, i in enumerate(pages):
+            if self.stop.is_set():
+                raise Stopped()
+            js, jp = wd / f"p{i:04d}.json", wd / f"p{i:04d}.jpg"
+            if not js.exists() or not jp.exists():
+                self.log(f"  ! Sayfa {i + 1}: henüz çevrilmemiş, atlandı.")
+                continue
+            probs = by_page[i]
+            focus = probs[0] if len(probs) == 1 else "\n".join(f"{k + 1}) {t}" for k, t in enumerate(probs))
+            self.progress(pos, len(pages), f"{label} — Sayfa {i + 1}: anlattığınız sorun düzeltiliyor...")
+            self.log(f"  → Sayfa {i + 1}: " + " | ".join(t[:80] for t in probs))
+            try:
+                a = json.loads(js.read_text(encoding="utf-8"))
+                orig = source.load_page(ch, i, side)
+                with Image.open(jp) as im:
+                    rend = im.convert("RGB")
+                t0 = time.time()
+                out, n_ch, notes = qa.fix_reported_problem(orig, rend, a, i + 1, focus, glossary=glossary)
+                dt = time.time() - t0
+                if n_ch > 0:
+                    save_json(js, a)
+                    save_jpg(jp, out, int(cfg.get("jpeg_quality", 90)))
+                    fixed += 1
+                    self.log(f"  ✔ Sayfa {i + 1}: {n_ch} düzeltme yapıldı ve sayfa yeniden çizildi ({dt:.0f} sn).")
+                else:
+                    self.log(f"  • Sayfa {i + 1}: değişiklik yapılmadı ({dt:.0f} sn).")
+                for nt in notes[:10]:
+                    self.log(f"      • {nt}")
+            except Stopped:
+                raise
+            except GeminiError as e:
+                if e.permanent:
+                    raise
+                self.log(f"  ! Sayfa {i + 1} düzeltilemedi: {e}")
+            except Exception as e:
+                self.log(f"  ! Sayfa {i + 1} hatası: {e}")
+
+        if fixed:
+            self._finish_status(chapter_id, wd, n)
+            if cfg.get("auto_export", True):
+                self.progress(len(pages), len(pages), f"{label} — Güncellenmiş PDF/CBZ hazırlanıyor...")
+                export.export_all(self.p, self.p.chapter(chapter_id), cfg)
+        self.progress(len(pages), len(pages), f"Hedefli düzeltme bitti: {fixed}/{len(pages)} sayfa güncellendi.")
+        self.log(f"[{label}] Hedefli düzeltme bitti: {fixed}/{len(pages)} sayfa güncellendi.")
+        return fixed
+
+    def review_chapters(self, chapter_ids, rounds=None):
+        """Seçili bölümlerde Antigravity görsel denetim ve düzeltme çalıştırır.
+        Henüz çevrilmemiş bölüm varsa önce normal çeviri + dizgi aşamasını çalıştırır."""
+        chs = sort_chapters([c for c in self.p.chapters() if c["id"] in set(chapter_ids)])
+        total = sum(c["n_pages"] for c in chs) or 1
+        base = 0
+        total_fixed = 0
+        for ch in chs:
+            if self.stop.is_set():
+                break
+            wd = self.p.work_dir(ch["id"])
+            n = source.page_count(ch["src"], ch["kind"])
+            if n != ch["n_pages"]:
+                self.p.update_chapter(ch["id"], n_pages=n)
+                ch["n_pages"] = n
+            label = f"{ch_label(ch)} {fmt_num(effective(ch))}"
+            has_rendered = any((wd / f"p{i:04d}.jpg").exists() and (wd / f"p{i:04d}.json").exists() for i in range(n))
+            try:
+                if not has_rendered:
+                    self.log(f"[{label}] Bölüm henüz çevrilmemiş; önce OCR, çeviri ve dizgi çalıştırılıyor...")
+                    prev_qa = self.cfg.get("visual_qa", False)
+                    prev_r = self.cfg.get("visual_qa_rounds", 1)
+                    try:
+                        self.cfg = dict(self.cfg, visual_qa=True)
+                        if rounds is not None:
+                            self.cfg["visual_qa_rounds"] = int(rounds)
+                        self.process(ch, base, total)
+                    finally:
+                        self.cfg = dict(self.cfg, visual_qa=prev_qa, visual_qa_rounds=prev_r)
+                else:
+                    fixed = self._visual_qa_chapter(ch, wd, n, set(), label, base, total, rounds=rounds)
+                    total_fixed += fixed
+                    if fixed > 0:
+                        self._finish_status(ch["id"], wd, n)
+                        if self.cfg.get("auto_export", True):
+                            self.progress(base + n, total, f"{label} — Güncellenmiş PDF/CBZ oluşturuluyor...")
+                            export.export_all(self.p, self.p.chapter(ch["id"]), self.cfg)
+            except Stopped:
+                self.log("Görsel denetim kullanıcı tarafından durduruldu.")
+                return False
+            except GeminiError as e:
+                self.log(f"KRİTİK HATA (Görsel Denetim): {e}")
+                raise
+            base += n
+        self.progress(total, total, f"Görsel denetim tamamlandı ({total_fixed} sayfa güncellendi).")
+        return not self.stop.is_set()

@@ -10,7 +10,8 @@ keyring>=24.0
 pytesseract>=0.3.10
 # Yerel modeller (RapidOCR / LaMa) icin. rapidocr_onnxruntime ayrica --no-deps ile kurulur
 # (kendi bagimliligi opencv-python, yukaridaki opencv-python-headless ile cakisir).
-onnxruntime>=1.17,<1.23
+onnxruntime-directml>=1.17; sys_platform == 'win32'
+onnxruntime>=1.17,<1.23; sys_platform != 'win32'
 pyclipper>=1.2.0
 shapely>=1.7.1,!=2.0.4
 six>=1.15.0

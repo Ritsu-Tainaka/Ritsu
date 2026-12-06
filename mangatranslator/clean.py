@@ -3,19 +3,36 @@ import cv2
 import numpy as np
 
 
-def to_px(box, W, H, pad=0.0):
+def to_px(box, W, H, pad=0.0, cap_aspect=False):
     y0, x0, y1, x1 = box
     bw, bh = (x1 - x0) * W / 1000, (y1 - y0) * H / 1000
-    px0 = max(0, int(x0 * W / 1000 - bw * pad)); px1 = min(W, int(x1 * W / 1000 + bw * pad))
-    py0 = max(0, int(y0 * H / 1000 - bh * pad)); py1 = min(H, int(y1 * H / 1000 + bh * pad))
+    dx, dy = bw * pad, bh * pad
+    if cap_aspect and pad > 0:
+        # Çok geniş tek satırlı metinlerde (ör. sayfa üstü bölüm başlığı: 900x80 px) genişliğin %30'u kadar
+        # yatay pay vermek (270 px!) yandaki logoları ve çizimi yutar; pay diğer kenarın katıyla sınırlanır.
+        dx = min(dx, max(bh * pad * 2.2, 14.0))
+        dy = min(dy, max(bw * pad * 2.2, 10.0))
+    px0 = max(0, int(x0 * W / 1000 - dx)); px1 = min(W, int(x1 * W / 1000 + dx))
+    py0 = max(0, int(y0 * H / 1000 - dy)); py1 = min(H, int(y1 * H / 1000 + dy))
     return px0, py0, px1, py1
+
+
+def _letter_h(hs):
+    """Harf boyu. Düz medyan, üç nokta/virgül ya da kısa küçük harfler ("To be continued!": çok sayıda e/o/n)
+    baskın olduğunda büyük harflerin/çıkıntılı harflerin (T, b, d, !) boyunu küçük tahmin ettirir."""
+    hs = sorted(float(h) for h in hs)
+    if not hs:
+        return 0.0
+    q = hs[int(0.82 * (len(hs) - 1))]
+    big = [h for h in hs if h >= 0.55 * q]
+    return float(np.median(big)) if big else float(np.median(hs))
 
 
 def clean_region(img, box, bmask=None, inpaint=None):
     """img: RGB np.ndarray (yerinde değiştirilir). Ölçümleri döndürür."""
     H, W = img.shape[:2]
-    X0, Y0, X1, Y1 = to_px(box, W, H, pad=0.30)      # geniş arama bölgesi
-    cx0, cy0, cx1, cy1 = to_px(box, W, H, pad=0.07)   # çekirdek (kutunun kendisi + küçük taşma payı)
+    X0, Y0, X1, Y1 = to_px(box, W, H, pad=0.30, cap_aspect=True)      # geniş arama bölgesi (aşırı geniş kutularda sınırlı)
+    cx0, cy0, cx1, cy1 = to_px(box, W, H, pad=0.07, cap_aspect=True)  # çekirdek (kutunun kendisi + küçük taşma payı)
     if X1 - X0 < 4 or Y1 - Y0 < 4:
         return None
     roi = img[Y0:Y1, X0:X1]
@@ -29,6 +46,8 @@ def clean_region(img, box, bmask=None, inpaint=None):
         inner = cv2.erode(bmask, np.ones((2 * e + 1, 2 * e + 1), np.uint8))[Y0:Y1, X0:X1]
 
     # Arka plan rengini yazıların bulunduğu çekirdekten değil, çevresindeki bölgeden ölç
+    bx0, by0, bx1, by1 = to_px(box, W, H)
+    tcore = (max(0, bx0 - X0), max(0, by0 - Y0), min(w, bx1 - X0), min(h, by1 - Y0))
     ring = np.ones((h, w), bool)
     ring[max(0, core[1] - 2):min(h, core[3] + 2), max(0, core[0] - 2):min(w, core[2] + 2)] = False
     if inner is not None:
@@ -36,35 +55,109 @@ def clean_region(img, box, bmask=None, inpaint=None):
         if ring.sum() < 20:
             ring = inner > 0
     else:
-        ring = np.zeros((h, w), bool)
-        ring[max(0, core[1]):core[3], max(0, core[0]):core[2]] = True
+        # Balonsuz yazı: kutunun içi koyu şerit mi (ör. siyah kutuda beyaz "To be continued!") yoksa açık/orta zemin mi?
+        t_sub = gray[tcore[1]:tcore[3], tcore[0]:tcore[2]]
+        if t_sub.size >= 20 and float((t_sub < 45).mean()) >= 0.45:
+            ring = np.zeros((h, w), bool)
+            ring[tcore[1]:tcore[3], tcore[0]:tcore[2]] = t_sub < 60
+        elif ring.sum() < 20:
+            ring = np.ones((h, w), bool)
     bg_src = gray[ring] if ring.sum() >= 20 else gray.ravel()
-    if inner is None:
-        mid = bg_src[(bg_src > 80) & (bg_src < 250)]
-        if mid.size >= 0.15 * bg_src.size:
-            bg_src = mid
     hist = cv2.GaussianBlur(np.bincount(bg_src, minlength=256).astype(np.float32).reshape(-1, 1), (1, 9), 0).ravel()
     bg = int(hist.argmax())
 
+    def inside_core(x, y, bw, bh):
+        return x >= core[0] and y >= core[1] and x + bw <= core[2] and y + bh <= core[3]
+
+    def center_in_core(x, y, bw, bh, mx=0.0, my=0.0):
+        return core[0] - mx <= x + bw / 2 <= core[2] + mx and core[1] - my <= y + bh / 2 <= core[3] + my
+
+    def touches(x, y, bw, bh):
+        return x <= 0 or y <= 0 or x + bw >= w or y + bh >= h
+
+    # Özel durum: koyu/desenli çizim üstünde BEYAZ DIŞ KONTURLU SİYAH HARFLER (ör. 1. sayfa bölüm başlığı).
+    # Doğrudan açık pikselleri eşiklemek gökyüzündeki tüm yıldızları/tramları seçip dev bir şeridi bozar;
+    # bunun yerine yalnızca beyaz konturla çevrili koyu harf gövdeleri + onlara bitişik beyaz kontur silinir.
+    # Not: Siyah şerit/kutu içindeki beyaz yazılarda ("To be continued!") 'o, b, e, d' harflerinin siyah iç
+    # boşlukları siyah harf sanılmasın diye koyu şerit kutularda (dark_box) bu dal çalıştırılmaz.
+    t_sub_chk = gray[tcore[1]:tcore[3], tcore[0]:tcore[2]]
+    dark_box = t_sub_chk.size >= 20 and float((t_sub_chk < 45).mean()) >= 0.45
+    if inner is None and not dark_box:
+        dk = (gray < 75).astype(np.uint8)
+        nd, dlab, dst, _ = cv2.connectedComponentsWithStats(dk, connectivity=8)
+        ch_h = max(1, core[3] - core[1])
+        outlined = []
+        for i in range(1, nd):
+            x, y, bw_, bh_, area_ = dst[i]
+            if area_ < 10 or bh_ < 6 or bh_ > 0.92 * ch_h or bw_ > 2.5 * ch_h or touches(x, y, bw_, bh_):
+                continue
+            if not center_in_core(x, y, bw_, bh_):
+                continue
+            x0_, y0_ = max(0, x - 4), max(0, y - 4)
+            x1_, y1_ = min(w, x + bw_ + 4), min(h, y + bh_ + 4)
+            own = (dlab[y0_:y1_, x0_:x1_] == i).astype(np.uint8)
+            halo = (cv2.dilate(own, np.ones((7, 7), np.uint8)) > 0) & (own == 0)
+            if halo.any() and float((gray[y0_:y1_, x0_:x1_][halo] > 195).mean()) >= 0.42:
+                outlined.append(i)
+        if len(outlined) >= 4:
+            med_o = _letter_h([dst[i][3] for i in outlined])
+            outlined = [i for i in outlined if 0.35 * med_o <= dst[i][3] <= 2.8 * med_o]
+        if len(outlined) >= 4:
+            med_o = _letter_h([dst[i][3] for i in outlined])
+            ok_d = np.zeros(nd, bool)
+            ok_d[outlined] = True
+            keep_d = ok_d[dlab].astype(np.uint8)
+            # Harflerin iç deliklerini (O, A, B, P, 0, 5) doldur (yalnızca harf boyutu kadar)
+            inv_d = (keep_d == 0).astype(np.uint8)
+            nh_, hlab_, hst_, _ = cv2.connectedComponentsWithStats(inv_d, connectivity=4)
+            for j in range(1, nh_):
+                hx, hy, hbw, hbh, ha = hst_[j]
+                if not touches(hx, hy, hbw, hbh) and hbw <= 1.2 * med_o and hbh <= 1.2 * med_o and ha <= 1.5 * med_o * med_o:
+                    keep_d[hlab_ == j] = 1
+            # Harflere doğrudan değen beyaz dış konturu ekle (uzaktaki yıldızlara/logoya sıçramaması için mesafe sınırlı)
+            orad = max(4, int(med_o * 0.36))
+            band = cv2.dilate(keep_d, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * orad + 1, 2 * orad + 1))) > 0
+            wh = ((gray > 165) & band).astype(np.uint8)
+            nw_, wlab_, wst_, _ = cv2.connectedComponentsWithStats(wh, connectivity=8)
+            touch_d = cv2.dilate(keep_d, np.ones((3, 3), np.uint8)) > 0
+            ok_w = np.zeros(nw_, bool)
+            for j in range(1, nw_):
+                wx, wy, wbw, wbh, _ = wst_[j]
+                if touches(wx, wy, wbw, wbh):
+                    continue
+                if (touch_d[wy:wy + wbh, wx:wx + wbw] & (wlab_[wy:wy + wbh, wx:wx + wbw] == j)).any():
+                    ok_w[j] = True
+            big = cv2.dilate(((keep_d > 0) | ok_w[wlab_]).astype(np.uint8),
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            bg_ring = (big == 0) & ring
+            bgc = np.median(roi[bg_ring], axis=0).astype(int).tolist() if bg_ring.sum() >= 20 else [bg, bg, bg]
+            done = False
+            if inpaint is not None:
+                try:
+                    done = bool(inpaint(img, (X0, Y0), big))
+                except Exception:
+                    done = False
+            if not done:
+                roi[:] = cv2.inpaint(np.ascontiguousarray(roi), big, 4, cv2.INPAINT_TELEA)
+            dt_d = cv2.distanceTransform(keep_d, cv2.DIST_L2, 3)
+            wts = [2 * float(dt_d[dlab == i].max()) / dst[i][3] for i in outlined if dst[i][3] >= 4]
+            return dict(flat=False, bg=bgc, ink=[0, 0, 0], text_h=float(med_o),
+                        weight=float(np.median(wts)) if wts else 0.25)
+
     if inner is None:
-        # Balonsuz yazı: noktalama ve ince kenarların da yakalanması için eşik 70'e çekildi
-        mask = ((gray.astype(np.int16) < bg - 70) if bg > 128 else (gray.astype(np.int16) > bg + 70)).astype(np.uint8)
+        # Balonsuz yazı: noktalama ve ince kenarların da yakalanması için eşik 65'e çekildi
+        mask = ((gray.astype(np.int16) < bg - 65) if bg > 128 else (gray.astype(np.int16) > bg + 65)).astype(np.uint8)
     else:
         mask = (np.abs(gray.astype(np.int16) - bg) > 45).astype(np.uint8)
     n, lab, st, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     dt = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
 
-    def inside_core(x, y, bw, bh):
-        return x >= core[0] and y >= core[1] and x + bw <= core[2] and y + bh <= core[3]
-
-    def touches(x, y, bw, bh):
-        return x <= 0 or y <= 0 or x + bw >= w or y + bh >= h
-
     # 1. geçiş: çekirdekteki harflerden tipik harf boyunu bul
-    amin, hmin = (6, 4) if inner is not None else (16, 6)
-    base = [i for i in range(1, n) if st[i][4] >= amin and st[i][3] >= hmin and inside_core(*st[i][:4])
+    amin, hmin = (6, 4) if inner is not None else (12, 5)
+    base = [i for i in range(1, n) if st[i][4] >= amin and st[i][3] >= hmin and center_in_core(*st[i][:4])
+            and not touches(*st[i][:4])
             and st[i][4] < 0.5 * w * h and not (st[i][2] >= 0.95 * (core[2] - core[0]) and st[i][3] >= 0.6 * (core[3] - core[1]))]
-    med = float(np.median([st[i][3] for i in base])) if base else 0.0
+    med = _letter_h([st[i][3] for i in base]) if base else 0.0
     heights, strokes = [], []
     flat_lab = lab.ravel()
     dtmax = np.zeros(n, np.float32)
@@ -84,11 +177,12 @@ def clean_region(img, box, bmask=None, inpaint=None):
             mx, my = 0.12 * (core[2] - core[0]), 0.12 * (core[3] - core[1])
             if med:                                         # çok geniş tek satırlarda pay, yandaki sayıyı
                 mx, my = min(mx, 1.2 * med), min(my, 1.2 * med)   # (içindekiler sayfa no.) yutmasın
-            if not (core[0] - mx <= x + bw / 2 <= core[2] + mx and core[1] - my <= y + bh / 2 <= core[3] + my):
+            if not center_in_core(x, y, bw, bh, mx, my):
                 continue
         if med and bh > 1.8 * med:
-            # büyük ilk harf / vurgulu harf: kutunun içindeyse yine silinir (yoksa "S B", "T Y" gibi kalıntı kalır)
-            if not (bh <= 3.5 * med and inside_core(x, y, bw, bh) and area < 0.15 * w * h):
+            # büyük ilk harf / çıkıntılı harf ("To be continued!" içindeki T, b, d, !): merkezi çekirdekteyse silinir
+            ok_tall = (inside_core(x, y, bw, bh) if inner is not None else center_in_core(x, y, bw, bh))
+            if not (bh <= 3.5 * med and ok_tall and area < 0.15 * w * h):
                 continue
         sel[i] = True
         if bh >= 4 and area >= 6 and (not med or bh >= 0.45 * med):
@@ -123,7 +217,12 @@ def clean_region(img, box, bmask=None, inpaint=None):
             return None
 
     prelim_bg = (keep == 0) if inner is None else ((keep == 0) & (inner > 0))
-    flat_thr = 14 if inner is not None else 8
+    if inner is None:
+        p_tight = np.zeros((h, w), bool)
+        p_tight[min(h, tcore[1] + 2):max(0, tcore[3] - 2), min(w, tcore[0] + 2):max(0, tcore[2] - 2)] = True
+        if (prelim_bg & p_tight).sum() >= 20:
+            prelim_bg = prelim_bg & p_tight
+    flat_thr = 14 if inner is not None else 12
     is_flat_est = prelim_bg.sum() > 20 and float(gray[prelim_bg].std()) < flat_thr
     med_h = np.median(heights) if heights else 6
     if is_flat_est or inner is not None:
@@ -131,11 +230,11 @@ def clean_region(img, box, bmask=None, inpaint=None):
     elif ink_sel.any():
         inv = (keep == 0).astype(np.uint8)
         n2, lab2, st2, _ = cv2.connectedComponentsWithStats(inv, connectivity=4)
-        cap = max(60, 6 * med_h * med_h)
+        cap = max(60, (2.2 if inner is None else 6.0) * med_h * med_h)
         holes = np.zeros((h, w), np.uint8)
         for j in range(1, n2):
             x_, y_, bw_, bh_, a_ = st2[j]
-            if not touches(x_, y_, bw_, bh_) and a_ <= cap:
+            if not touches(x_, y_, bw_, bh_) and a_ <= cap and (inner is not None or (bw_ <= 1.8 * med_h and bh_ <= 1.8 * med_h)):
                 holes[lab2 == j] = 1
         keep = np.maximum(keep, holes)
         # Beyaz dış konturlu/gölgeli harf kenarlarını da tamamen silmek için genişletme payı artırıldı
@@ -146,11 +245,25 @@ def clean_region(img, box, bmask=None, inpaint=None):
 
     bgmask = (big == 0) if inner is None else ((big == 0) & (inner > 0))
     sel_bg = bgmask.copy()
-    sel_bg[:, :max(0, core[0])] = False; sel_bg[:, core[2]:] = False
-    sel_bg[:max(0, core[1]), :] = False; sel_bg[core[3]:, :] = False
+    if inner is None:
+        # Siyah kutu/şerit kenarındaki beyaz çerçeve 'sel_bg' içine girip düz kutuyu 'desenli' sanmasın
+        ix0, iy0 = min(w, tcore[0] + 2), min(h, tcore[1] + 2)
+        ix1, iy1 = max(0, tcore[2] - 2), max(0, tcore[3] - 2)
+        sel_bg[:, :ix0] = False; sel_bg[:, ix1:] = False
+        sel_bg[:iy0, :] = False; sel_bg[iy1:, :] = False
+    else:
+        sel_bg[:, :max(0, core[0])] = False; sel_bg[:, core[2]:] = False
+        sel_bg[:max(0, core[1]), :] = False; sel_bg[core[3]:, :] = False
     if sel_bg.sum() < 20:
         sel_bg = bgmask
     flat = sel_bg.sum() > 20 and float(gray[sel_bg].std()) < flat_thr
+    if not flat and inner is not None and sel_bg.sum() > 20:
+        # Düz beyaz konuşma balonunun iç sınırına sızan birkaç kenar/diken pikseli std değerini yükseltip
+        # gereksiz yere 20 sn'lik AOT/LaMa çalıştırmasın: balon içinin %88+'sı beyazsa düz balondur.
+        g_sel = gray[sel_bg]
+        if float(np.median(g_sel)) >= 242 and float((g_sel > 230).mean()) >= 0.88:
+            flat = True
+            sel_bg = sel_bg & (gray > 230)
 
     ink_px = roi[ink_mask]
     if len(ink_px):
@@ -161,13 +274,27 @@ def clean_region(img, box, bmask=None, inpaint=None):
         ink = [0, 0, 0] if bg_lum >= 128 else [255, 255, 255]
     if max(ink) - min(ink) < 35:
         ink_lum = 0.3 * ink[0] + 0.59 * ink[1] + 0.11 * ink[2]
-        if ink_lum < 115:
+        if ink_lum < 115 or (bg_lum > 170 and ink_lum < 145):
             ink = [0, 0, 0]
-        elif ink_lum > 165:
+        elif ink_lum > 165 or (bg_lum < 85 and ink_lum > 125):
             ink = [255, 255, 255]
 
     if flat:
-        roi[big.astype(bool)] = np.median(roi[sel_bg], axis=0).astype(np.uint8)
+        fillc = np.median(roi[sel_bg], axis=0).astype(np.uint8)
+        roi[big.astype(bool)] = fillc
+        # Harflerin çevresinde kalan soluk gri iz (büyütülmüş sayfada harf kenarı halesi) de zemin rengine
+        # boyanır; koyu çizgiler (balon kenarı, çizim) eşiğin üstünde kaldığı için dokunulmaz.
+        # JPEG blok gürültüsü küçük sayfa büyütülünce harften ~yarım harf boyu uzağa kadar yayılır.
+        k2 = max(k, int(0.5 * med_h))
+        ring = cv2.dilate(big, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k2 + 1, 2 * k2 + 1))) > 0
+        ring &= big == 0
+        if inner is not None:
+            ring &= inner > 0
+        fl = 0.3 * float(fillc[0]) + 0.59 * float(fillc[1]) + 0.11 * float(fillc[2])
+        d = np.abs(cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY).astype(np.float32) - fl)
+        faint = ring & (d > 3) & (d < 50)
+        if faint.any():
+            roi[faint] = fillc
     else:
         done = False
         if inpaint is not None:
@@ -216,7 +343,7 @@ def snap_box(img, box, bubble_mask=None):
     Güvenilir bir sonuç yoksa kutu olduğu gibi döner.
     """
     H, W = img.shape[:2]
-    X0, Y0, X1, Y1 = to_px(box, W, H, pad=0.30)
+    X0, Y0, X1, Y1 = to_px(box, W, H, pad=0.30, cap_aspect=True)
     bx0, by0, bx1, by1 = to_px(box, W, H)
     if X1 - X0 < 8 or Y1 - Y0 < 8 or bx1 - bx0 < 4 or by1 - by0 < 4:
         return list(box)
@@ -251,10 +378,49 @@ def snap_box(img, box, bubble_mask=None):
         cand.append((x, y, bw, bh))
     if not cand:
         return list(box)
-    med = float(np.median([c[3] for c in cand]))
+    med = _letter_h([c[3] for c in cand])
     cand = [c for c in cand if c[3] <= 3.5 * med]                 # yazıdan çok büyük parçalar (çizim) atılır
     if not cand:
         return list(box)
+    # Harften küçük parçalar (nokta, virgül) yalnızca harflerin hemen yanındaysa sayılır: kutunun kenarındaki
+    # tram noktaları/çizim kırıntıları kutuyu çizimin üstüne doğru büyütmesin (yoksa silme çizimi de siler).
+    letters = [c for c in cand if c[3] >= 0.45 * med]
+
+    def alone(c):                                  # satırında yanında başka harf olmayan parça
+        x, y, bw, bh = c
+        for o in letters:
+            if o is c:
+                continue
+            ov = min(y + bh, o[1] + o[3]) - max(y, o[1])
+            if ov >= 0.5 * min(bh, o[3]) and max(o[0] - (x + bw), x - (o[0] + o[2])) <= 0.6 * med:
+                return False
+        return True
+    if len(letters) >= 3:
+        # OCR kutusunun dışına taşan, satırında yalnız duran harf boyutlu parça (tram/çizim kırıntısı) harf değildir
+        letters = [c for c in letters if not (alone(c) and not (c[0] >= cx0 and c[1] >= cy0 and c[0] + c[2] <= cx1
+                                                                    and c[1] + c[3] <= cy1))]
+    if letters:
+        def near(c, refs):                         # bir harfin (ya da eklenmiş noktanın) hemen yanında
+            x, y, bw, bh = c
+            for o in refs:
+                gx = max(o[0] - (x + bw), x - (o[0] + o[2]), 0)
+                gy = max(o[1] - (y + bh), y - (o[1] + o[3]), 0)
+                if (gx <= 0.6 * med and gy <= 0.3 * med) or (gx <= 0 and gy <= 1.0 * med):
+                    return True                     # aynı satırda yanında ya da (dikey yazıda) altında/üstünde
+            return False
+        lx0 = min(c[0] for c in letters) - 1.8 * med; lx1 = max(c[0] + c[2] for c in letters) + 1.8 * med
+        ly0 = min(c[1] for c in letters) - 1.8 * med; ly1 = max(c[1] + c[3] for c in letters) + 1.8 * med
+        # tramlı zeminde nokta zinciri zemine doğru uzamasın: harflerin en çok ~2 harf ötesine kadar
+        small = [c for c in cand if c[3] < 0.45 * med and c[0] >= lx0 and c[0] + c[2] <= lx1
+                 and c[1] >= ly0 and c[1] + c[3] <= ly1]
+        got = list(letters)
+        for _ in range(8):                          # "..." gibi zincirler: nokta noktaya bağlanır
+            add = [c for c in small if near(c, got)]
+            if not add:
+                break
+            got += add
+            small = [c for c in small if not any(c is a for a in add)]
+        cand = got
     nx0 = min(c[0] for c in cand); ny0 = min(c[1] for c in cand)
     nx1 = max(c[0] + c[2] for c in cand); ny1 = max(c[1] + c[3] for c in cand)
     p = max(2, int(med * 0.15))

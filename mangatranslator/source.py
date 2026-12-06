@@ -117,15 +117,25 @@ def _to_rgb(im):
     return im.convert("RGB")
 
 
+def _upscale(img, long_side):
+    """Düşük çözünürlüklü taramalar (ör. 784x1145) PDF sayfaları gibi long_side boyuna büyütülür.
+    Yazı bulma, balon silme ve dizgi bu boya göre ayarlı; küçük sayfada harf kalıntısı ve bölünmüş balon olur.
+    Büyük taramalar olduğu gibi kalır."""
+    if long_side and max(img.size) < 0.8 * long_side:
+        s = long_side / max(img.size)
+        img = img.resize((round(img.width * s), round(img.height * s)), Image.LANCZOS)
+    return img
+
+
 def load_page(ch, idx, long_side=2200):
     """Bölümün idx. sayfasını RGB PIL görseli olarak döndürür."""
     if ch["kind"] == "dir":
-        return _to_rgb(Image.open(_img_files(ch["src"])[idx]))
+        return _upscale(_to_rgb(Image.open(_img_files(ch["src"])[idx])), long_side)
     if ch["kind"] == "cbz":
         with _lock:
             z = _open_zip(ch["src"])
             data = z.read(_zip_images(ch["src"])[idx])
-        return _to_rgb(Image.open(io.BytesIO(data)))
+        return _upscale(_to_rgb(Image.open(io.BytesIO(data))), long_side)
     try:
         import pymupdf as fitz
     except ImportError:

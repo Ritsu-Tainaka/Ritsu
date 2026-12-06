@@ -40,6 +40,37 @@ def has_turkish(path):
         return True
 
 
+@lru_cache(maxsize=64)
+def _cmap(path):
+    try:
+        from fontTools.ttLib import TTFont
+        return frozenset(TTFont(str(path), lazy=True).getBestCmap())
+    except Exception:
+        return None
+
+
+_SUBST = {"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u2212": "-", "\u30fc": "-",
+          "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2026": "...", "\u00a0": " "}
+
+
+def clean_text(text, path):
+    """Fontta olmayan karakterler kutu (▯) olarak çizilmesin: benzeriyle değiştir, yoksa at."""
+    import unicodedata
+    cm = _cmap(path)
+    if not cm:
+        return text
+    text = unicodedata.normalize("NFC", text).replace("i\u0307", "i")
+    out = []
+    for c in text:
+        if c.isspace() or ord(c) in cm:
+            out.append(c)
+            continue
+        alt = _SUBST.get(c) or unicodedata.normalize("NFKC", c)
+        if alt and all(ord(a) in cm for a in alt):
+            out.append(alt)
+    return "".join(out)
+
+
 def choices():
     """Ayarlarda seçilebilecek font dosyaları (hazır + kullanıcı)."""
     names = set()

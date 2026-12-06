@@ -5,7 +5,7 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 from PIL import Image, ImageTk
 from . import settings as S, store, source, pipeline, export, fonts, theme, ocr
 from .chapters import effective, fmt_num, sort_chapters, check_order, chapter_warnings, label as ch_label
-from .gemini import Gemini, GeminiError
+from .gemini import Gemini, GeminiError, AntigravityCLI
 from .render import render_page
 
 _LINE = getattr(theme, "LINE", "#303542")
@@ -33,6 +33,25 @@ def _load_opencv_cfg():
     except Exception:
         cfg["inpaint"] = "opencv"
     return cfg
+
+
+def _translation_ready(cfg, parent=None):
+    """Çeviri sağlayıcısının hazır olup olmadığını denetler -> (ok: bool, api_key: str)."""
+    prov = cfg.get("provider", "antigravity")
+    if prov == "antigravity":
+        if S.find_agy_bin(cfg.get("agy_path", "")):
+            return True, ""
+        messagebox.showwarning(
+            "Antigravity CLI",
+            "Antigravity CLI (agy) bulunamadı.\nAntigravity kurulumunu kontrol edin ya da Ayarlar'dan Gemini REST API seçin.",
+            parent=parent,
+        )
+        return False, ""
+    key = S.get_api_key()
+    if not key:
+        messagebox.showwarning("API anahtarı", "Önce Menü > Ayarlar'dan Gemini API anahtarını girin.", parent=parent)
+        return False, ""
+    return True, key
 
 
 def _stripe_tree(tv):
@@ -138,6 +157,7 @@ class App(tk.Tk):
 
     def update_side_info(self):
         c = _load_opencv_cfg()
+        prov_lbl = "Antigravity CLI" if c.get("provider", "antigravity") == "antigravity" else "Gemini API"
         ocr_map = {"auto": "Otomatik", "rapid": "RapidOCR", "tesseract": "Tesseract"}
         mode = "Yerel OCR (" + ocr_map.get(c.get("ocr_engine", "auto"), "Otomatik") + ")"
         tl = c.get("thinking_level", "medium")
@@ -147,8 +167,9 @@ class App(tk.Tk):
             inp_label = _m.inpaint_label(c.get("inpaint", "opencv")).split(" (")[0].split(" — ")[0]
         except Exception:
             inp_label = "OpenCV"
+        vqa = f"\n• Görsel denetim: Açık ({c.get('visual_qa_rounds', 1)} tur)" if c.get("visual_qa") else ""
         self.side_info.config(
-            text=f"• OCR: {mode}\n• Model: {c.get('model', '')}\n• Düşünme: {tl_map.get(tl, tl)}\n• Silme: {inp_label}"
+            text=f"• Çeviri: {prov_lbl}\n• OCR: {mode}\n• Model: {c.get('model', '')}\n• Düşünme: {tl_map.get(tl, tl)}\n• Silme: {inp_label}{vqa}"
         )
 
     def report_callback_exception(self, exc, val, tb):
@@ -320,6 +341,8 @@ class ProjectView(ttk.Frame):
         add_group(row1, "Düzenle", [
             ("🖼 Sayfa düzenle", self.edit_pages),
             ("💬 Metinler", self.proofread),
+            ("🤖 Görsel denetle", self.visual_qa_selected),
+            ("🎯 Sayfa + sorun", self.targeted_fix_selected),
         ], last=True)
 
         add_group(row2, "Çıktı", [
@@ -359,9 +382,9 @@ class ProjectView(ttk.Frame):
         for c, t, w, a in [
             ("sira", "#", 48, "center"),
             ("no", "Bölüm", 86, "center"),
-            ("ad", "Kaynak Adı", 380, "w"),
+            ("ad", "Kaynak Adı", 320, "w"),
             ("sayfa", "Sayfa", 86, "center"),
-            ("durum", "Durum", 170, "w"),
+            ("durum", "Durum", 230, "w"),
             ("uyari", "Uyarı", 220, "w"),
         ]:
             self.tree.heading(c, text=t)
@@ -380,6 +403,8 @@ class ProjectView(ttk.Frame):
         for txt, cmd in [
             ("🖼  Sayfa düzenle", self.edit_pages),
             ("💬  Metinleri gözden geçir", self.proofread),
+            ("🤖  Antigravity görsel denetle ve düzelt", self.visual_qa_selected),
+            ("🎯  Sayfa ve sorun söyle, sadece onu düzelt", self.targeted_fix_selected),
             (None, None),
             ("✎  Numarayı düzelt", self.fix_num),
             ("📑  PDF yap", self.export_selected),
@@ -521,7 +546,7 @@ class ProjectView(ttk.Frame):
                     fmt_num(effective(c)) + (" ✎" if c["manual_num"] is not None else ""),
                     c["name"],
                     f"{c['done']}/{c['n_pages']}",
-                    "●  " + str(c["status"]),
+                    "●  " + str(c["status"]) + ("   ✔ Denetlendi" if c.get("qa_at") else ""),
                     ("⚠ " + warn[c["id"]]) if c["id"] in warn else "",
                 )
                 self.tree.insert("", "end", iid=iid, tags=tags, values=vals)
@@ -539,7 +564,7 @@ class ProjectView(ttk.Frame):
                     fmt_num(effective(c)) + (" ✎" if c["manual_num"] is not None else ""),
                     c["name"],
                     f"{c['done']}/{c['n_pages']}",
-                    "●  " + str(c["status"]),
+                    "●  " + str(c["status"]) + ("   ✔ Denetlendi" if c.get("qa_at") else ""),
                     ("⚠ " + warn[c["id"]]) if c["id"] in warn else "",
                 )
                 if self._row_cache.get(iid) != (tags, vals):
@@ -639,8 +664,9 @@ class ProjectView(ttk.Frame):
         ids = self.selected_ids() or [c["id"] for c in self.p.chapters() if not c["status"].startswith("çevrildi")]
         if not ids:
             return messagebox.showinfo("Bilgi", "Çevrilecek bölüm yok.")
-        if not S.get_api_key():
-            messagebox.showwarning("API anahtarı", "Önce Menü > Ayarlar'dan Gemini API anahtarını girin.")
+        cfg = _load_opencv_cfg()
+        ok_tr, api_key = _translation_ready(cfg, self)
+        if not ok_tr:
             return SettingsDialog(self.app)
         chs = sort_chapters([c for c in self.p.chapters() if c["id"] in ids])
         w = check_order(sort_chapters(self.p.chapters()))
@@ -652,8 +678,7 @@ class ProjectView(ttk.Frame):
         self.stop.clear()
         self.btn_start.config(state="disabled")
         self.btn_stop.config(state="normal")
-        cfg = _load_opencv_cfg()
-        pl = pipeline.Pipeline(self.p, cfg, S.get_api_key(), self.stop, self.log,
+        pl = pipeline.Pipeline(self.p, cfg, api_key, self.stop, self.log,
                                lambda d, t, m: self.q.put(("progress", d, t, m)))
 
         def work():
@@ -717,6 +742,104 @@ class ProjectView(ttk.Frame):
         self.worker = threading.Thread(target=work, daemon=True)
         self.worker.start()
 
+    def visual_qa_selected(self):
+        if self.busy():
+            return
+        ids = self.selected_ids()
+        if not ids:
+            return messagebox.showinfo("Bilgi", "Önce listeden bir veya birkaç bölüm seçin.")
+        if any(isinstance(w, (PageEditor, ProofreadDialog)) and w.winfo_exists() for w in self.winfo_children()):
+            return messagebox.showinfo("Bilgi", "Önce sayfa düzenleme / metin penceresini kapatın (aynı dosyalara yazarlar).")
+        cfg = _load_opencv_cfg()
+        if not S.find_agy_bin(cfg.get("agy_path", "")):
+            return messagebox.showwarning(
+                "Antigravity CLI",
+                "Görsel denetim için Antigravity CLI (agy) kurulu olmalıdır.",
+                parent=self,
+            )
+        chs = sort_chapters([c for c in self.p.chapters() if c["id"] in ids])
+        untrans = [c for c in chs if not any((self.p.work_dir(c["id"]) / f"p{i:04d}.jpg").exists() for i in range(c["n_pages"]))]
+        api_key = ""
+        if untrans:
+            ok_tr, api_key = _translation_ready(cfg, self)
+            if not ok_tr:
+                return SettingsDialog(self.app)
+        extra = f"\n\nNot: {len(untrans)} bölüm henüz çevrilmemiş; önce OCR, çeviri ve dizgi çalıştırılıp ardından görsel denetim yapılacak." if untrans else ""
+        rounds = int(cfg.get("visual_qa_rounds", 1) or 1)
+        msg = (
+            f"Seçili {len(chs)} bölüm Antigravity ajanı ile orijinal sayfalarla karşılaştırılacak.\n"
+            f"OCR hataları, eksik çeviriler, silinmemiş yazılar ve dizgi/taşma sorunları tespit edilip otomatik düzeltilecek "
+            f"(en fazla {rounds} tur).{extra}\n\nBaşlansın mı?"
+        )
+        if not messagebox.askyesno("Antigravity Görsel Denetim", msg, parent=self):
+            return
+        self.stop.clear()
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        pl = pipeline.Pipeline(self.p, cfg, api_key, self.stop, self.log,
+                               lambda d, t, m: self.q.put(("progress", d, t, m)))
+
+        def work():
+            _lower_thread_priority()
+            try:
+                ok = pl.review_chapters(ids, rounds=rounds)
+                self.q.put(("done", "Görsel denetim tamamlandı." if ok else "Durduruldu."))
+            except Exception as e:
+                self.log(f"HATA: {e}")
+                if not isinstance(e, GeminiError):
+                    self.log(traceback.format_exc())
+                self.q.put(("done", "Hata nedeniyle durdu."))
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
+    def targeted_fix_selected(self):
+        """Sayfa numarası + sorun anlatımı alınan paneli açar; yalnızca o sayfalar o sorun için düzeltilir."""
+        if self.busy():
+            return messagebox.showinfo("Bilgi", "Başka bir işlem sürüyor; bitmesini bekleyin.")
+        ids = self.selected_ids()
+        if not ids:
+            return messagebox.showinfo("Bilgi", "Önce listeden bir bölüm seçin.")
+        if any(isinstance(w, (PageEditor, ProofreadDialog)) and w.winfo_exists() for w in self.winfo_children()):
+            return messagebox.showinfo("Bilgi", "Önce sayfa düzenleme / metin penceresini kapatın (aynı dosyalara yazarlar).")
+        c = self.p.chapter(ids[0])
+        if not any((self.p.work_dir(c["id"]) / f"p{i:04d}.json").exists() for i in range(c["n_pages"])):
+            return messagebox.showinfo("Bilgi", "Bu bölümde henüz çevrilmiş sayfa yok.")
+        cfg = _load_opencv_cfg()
+        if not S.find_agy_bin(cfg.get("agy_path", "")):
+            return messagebox.showwarning("Antigravity CLI", "Bu özellik için Antigravity CLI (agy) kurulu olmalıdır.", parent=self)
+        for w in self.winfo_children():
+            if isinstance(w, TargetedFixDialog) and w.winfo_exists():
+                w.destroy()
+        TargetedFixDialog(self, self.p, c)
+
+    def run_targeted_fix(self, chapter_id, items):
+        """Paneldeki listeyi arka planda çalıştırır (Durdur düğmesiyle kesilebilir)."""
+        if self.busy():
+            return messagebox.showinfo("Bilgi", "Başka bir işlem sürüyor; bitmesini bekleyin.")
+        cfg = _load_opencv_cfg()
+        self.stop.clear()
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        pl = pipeline.Pipeline(self.p, cfg, "", self.stop, self.log,
+                               lambda d, t, m: self.q.put(("progress", d, t, m)), client=object())
+
+        def work():
+            _lower_thread_priority()
+            try:
+                n_fixed = pl.targeted_fix(chapter_id, items)
+                self.q.put(("done", f"Hedefli düzeltme bitti: {n_fixed} sayfa güncellendi."
+                            if not self.stop.is_set() else "Durduruldu."))
+            except Exception as e:
+                if e.__class__.__name__ == "Stopped":
+                    self.q.put(("done", "Durduruldu."))
+                    return
+                self.log(f"HATA: {e}")
+                if not isinstance(e, GeminiError):
+                    self.log(traceback.format_exc())
+                self.q.put(("done", "Hata nedeniyle durdu."))
+        self.worker = threading.Thread(target=work, daemon=True)
+        self.worker.start()
+
     def reset_selected(self):
         ids = self.selected_ids()
         if not ids:
@@ -728,7 +851,7 @@ class ProjectView(ttk.Frame):
             return
         for cid in ids:
             shutil.rmtree(self.p.work_dir(cid), ignore_errors=True)
-            self.p.update_chapter(cid, status="bekliyor", done=0, failed=0)
+            self.p.update_chapter(cid, status="bekliyor", done=0, failed=0, qa_at=0)
         self.refresh(full=True)
         self.status.config(text=f"{len(ids)} bölüm sıfırlandı. ▶ Çeviriyi Başlat ile yeniden çevirebilirsiniz.")
 
@@ -874,18 +997,33 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(f, text="API bağlantısı, düşünme seviyesi, detaylı çeviri üslubu ve OCR motorları.",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 14))
 
-        # --- KART 1: GEMINI ---
+        # --- KART 1: ÇEVİRİ BAĞLANTISI ---
         c1 = ttk.Frame(f, style="Card.TFrame", padding=(16, 14))
         c1.pack(fill="x", pady=(0, 12))
-        ttk.Label(c1, text="Gemini bağlantısı", style="Section.TLabel", background=_SURF).pack(anchor="w", pady=(0, 8))
+        ttk.Label(c1, text="Çeviri bağlantısı", style="Section.TLabel", background=_SURF).pack(anchor="w", pady=(0, 8))
 
-        ttk.Label(c1, text="Gemini API anahtarı (aistudio.google.com/apikey):", background=_SURF).pack(anchor="w")
+        ttk.Label(c1, text="Çeviri sağlayıcısı:", background=_SURF).pack(anchor="w")
+        self.PROVIDERS = {
+            "Antigravity CLI (API anahtarı gerekmez — yerel Antigravity oturumu)": "antigravity",
+            "Gemini REST API (AI Studio API anahtarı ile)": "gemini",
+        }
+        self.provider_cb = ttk.Combobox(c1, values=list(self.PROVIDERS), state="readonly")
+        cur_prov = self.cfg.get("provider", "antigravity")
+        self.provider_cb.set(next((k for k, v in self.PROVIDERS.items() if v == cur_prov), next(iter(self.PROVIDERS))))
+        self.provider_cb.pack(fill="x", pady=(3, 2))
+        self.agy_st = ttk.Label(c1, text="", style="Small.TLabel", background=_SURF, wraplength=600, justify="left")
+        self.agy_st.pack(anchor="w", pady=(0, 8))
+
+        ttk.Label(c1, text="Gemini API anahtarı (yalnızca Gemini REST API seçiliyken gerekir):", background=_SURF).pack(anchor="w")
         k0, src0 = S.get_api_key_info()
         self.stored_key = bool(k0) and not src0.startswith("ortam")
         self.key = tk.StringVar(value=k0.strip())
-        ttk.Entry(c1, textvariable=self.key, show="•").pack(fill="x", pady=(3, 2))
+        self.key_entry = ttk.Entry(c1, textvariable=self.key, show="•")
+        self.key_entry.pack(fill="x", pady=(3, 2))
         ttk.Label(c1, text=f"Kullanılan kaynak: {src0}" + (f" (son 4 hane: {k0.strip()[-4:]})" if k0 else ""),
                   style="Small.TLabel", background=_SURF).pack(anchor="w")
+        self.provider_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_provider_change())
+        self._on_provider_change()
 
         ttk.Label(c1, text="Model (görsel ve metin destekli):", background=_SURF).pack(anchor="w", pady=(10, 3))
         mrow = ttk.Frame(c1, style="Card.TFrame")
@@ -925,6 +1063,21 @@ class SettingsDialog(tk.Toplevel):
         ttk.Checkbutton(c1, text="Efekt yazılarını (SFX) da çevir", variable=self.sfx).pack(anchor="w", pady=2)
         ttk.Checkbutton(c1, text="Bölüm bitince PDF'i otomatik üret", variable=self.auto).pack(anchor="w", pady=2)
         ttk.Checkbutton(c1, text="PDF'e ek olarak .cbz arşivi de üret", variable=self.cbz).pack(anchor="w", pady=2)
+        self.proof = tk.BooleanVar(value=self.cfg.get("proofread", False))
+        ttk.Checkbutton(c1, text="Çeviriyi ikinci kez kontrol ettir (anlam ve yazım hatalarını düzeltir; paket başına +1 istek)",
+                        variable=self.proof).pack(anchor="w", pady=2)
+        self.vqa = tk.BooleanVar(value=self.cfg.get("visual_qa", False))
+        ttk.Checkbutton(c1, text="Çeviri sonrası Antigravity görsel denetim ve otonom düzeltme (orijinal sayfayla karşılaştırıp OCR, silme ve dizgiyi düzeltir)",
+                        variable=self.vqa).pack(anchor="w", pady=2)
+        vqa_row = ttk.Frame(c1, style="Card.TFrame")
+        vqa_row.pack(fill="x", padx=(24, 0), pady=(0, 4))
+        self.vqa_rounds = tk.IntVar(value=int(self.cfg.get("visual_qa_rounds", 1) or 1))
+        ttk.Label(vqa_row, text="Görsel denetim en fazla tur:", background=_SURF).pack(side="left")
+        ttk.Spinbox(vqa_row, from_=1, to=3, textvariable=self.vqa_rounds, width=4).pack(side="left", padx=(6, 10))
+        ttk.Label(vqa_row, text="(2 seçilirse düzeltilen sayfa bir kez daha doğrulanır)", style="Small.TLabel", background=_SURF).pack(side="left")
+        self.fallback = tk.BooleanVar(value=self.cfg.get("auto_fallback", False))
+        ttk.Checkbutton(c1, text="Model yoğunsa (503) otomatik olarak yedek modele geç (3.5 Flash Lite → Flash-Lite → 3.5/2.5 Flash)",
+                        variable=self.fallback).pack(anchor="w", pady=2)
 
         # --- KART 2: DETAYLI ÇEVİRİ ÜSLUBU VE TALİMATLAR ---
         c_style = ttk.Frame(f, style="Card.TFrame", padding=(16, 14))
@@ -992,12 +1145,12 @@ class SettingsDialog(tk.Toplevel):
 
         r3 = ttk.Frame(c2, style="Card.TFrame")
         r3.pack(fill="x", pady=(0, 4))
-        self.batch = tk.IntVar(value=self.cfg.get("eco_batch", 200))
+        self.batch = tk.IntVar(value=self.cfg.get("eco_batch", 0))
         self.rtl = tk.BooleanVar(value=self.cfg.get("rtl", True))
-        ttk.Label(r3, text="İstek başına en fazla kutu:", background=_SURF).pack(side="left")
-        ttk.Spinbox(r3, from_=10, to=500, textvariable=self.batch, width=6).pack(side="left", padx=(6, 14))
+        ttk.Label(r3, text="İstek başına en fazla kutu (0 = sınırsız):", background=_SURF).pack(side="left")
+        ttk.Spinbox(r3, from_=0, to=5000, increment=10, textvariable=self.batch, width=6).pack(side="left", padx=(6, 14))
         ttk.Checkbutton(r3, text="Sağdan sola okuma (Manga)", variable=self.rtl).pack(side="left")
-        ttk.Label(c2, text="İpucu: 200-300 kutu ayarı 1-2 bölümü tek istekte göndererek günlük RPD kotasını korur.",
+        ttk.Label(c2, text="İpucu: 0 = bölümün tamamı tek istekte gider (bölüm başına 1 istek, günlük RPD kotasını en iyi korur).",
                   style="Small.TLabel", background=_SURF, wraplength=600, justify="left").pack(anchor="w")
 
         # --- KART: YAZI SİLME MOTORU ---
@@ -1134,13 +1287,33 @@ class SettingsDialog(tk.Toplevel):
             self._ui(done)
         threading.Thread(target=work, daemon=True).start()
 
+    def _selected_provider(self):
+        return self.PROVIDERS.get(self.provider_cb.get(), "antigravity")
+
+    def _on_provider_change(self):
+        prov = self._selected_provider()
+        if prov == "antigravity":
+            b = S.find_agy_bin(self.cfg.get("agy_path", ""))
+            self.agy_st.config(
+                text=f"✔ Antigravity CLI hazır: {b}  (API anahtarı gerekmez)"
+                if b else "✘ Antigravity CLI (agy) bulunamadı. Kurulumu kontrol edin ya da Gemini REST API seçin."
+            )
+            self.key_entry.config(state="disabled")
+        else:
+            self.agy_st.config(text="Gemini REST API kullanılacak (aşağıya AI Studio API anahtarınızı girin).")
+            self.key_entry.config(state="normal")
+
     def list_models(self):
+        prov = self._selected_provider()
         key, model = self.key.get().strip(), self.model.get()
         self.config(cursor="watch")
 
         def work():
             try:
-                ms, err = Gemini(key, model).list_models(), None
+                if prov == "antigravity":
+                    ms, err = AntigravityCLI(model, agy_path=self.cfg.get("agy_path", "")).list_models(), None
+                else:
+                    ms, err = Gemini(key, model).list_models(), None
             except Exception as e:
                 ms, err = None, e
 
@@ -1152,6 +1325,8 @@ class SettingsDialog(tk.Toplevel):
                     messagebox.showerror("Hata", str(err), parent=self)
                 else:
                     self.model.config(values=ms)
+                    if ms and self.model.get() not in ms:
+                        self.model.set(ms[0])
                     messagebox.showinfo("Modeller", f"{len(ms)} model bulundu; listeden seçebilirsiniz.", parent=self)
             self._ui(show)
         threading.Thread(target=work, daemon=True).start()
@@ -1167,10 +1342,12 @@ class SettingsDialog(tk.Toplevel):
 
     def save(self):
         try:
-            rpm, side, batch = (int(v.get()) for v in (self.rpm, self.side, self.batch))
+            rpm, side, batch, vqa_r = (int(v.get()) for v in (self.rpm, self.side, self.batch, self.vqa_rounds))
         except (tk.TclError, ValueError):
             return messagebox.showerror("Hata", "Sayısal alanlara geçerli bir tam sayı girin.", parent=self)
+        prov = self._selected_provider()
         self.cfg.update(
+            provider=prov,
             model=self.model.get().strip() or S.DEFAULTS["model"],
             thinking_level=self.THINKING_LEVELS.get(self.thinking.get(), "medium"),
             translation_style=self.STYLES.get(self.style_cb.get(), "natural"),
@@ -1180,13 +1357,17 @@ class SettingsDialog(tk.Toplevel):
             translate_sfx=self.sfx.get(),
             auto_export=self.auto.get(),
             export_cbz=self.cbz.get(),
+            proofread=self.proof.get(),
+            visual_qa=self.vqa.get(),
+            visual_qa_rounds=max(1, min(3, vqa_r)),
+            auto_fallback=self.fallback.get(),
             tesseract_path=self.tess.get().strip(),
             ocr_engine=self.OCRS.get(self.ocr.get(), "auto"),
             inpaint=self.INPAINTS.get(self.inp.get(), "opencv"),
             text_snap=self.snap.get(),
             erase_nearby=self.near.get(),
             text_detector_model=self.tdet.get(),
-            eco_batch=max(1, batch),
+            eco_batch=max(0, batch),
             rtl=self.rtl.get(),
             font_map={k: v.get() for k, v in self.fm.items() if v.get() != "(varsayılan)"},
         )
@@ -1202,7 +1383,7 @@ class SettingsDialog(tk.Toplevel):
         key, where = self.key.get().strip(), None
         if key:
             where = S.set_api_key(key)
-        elif self.stored_key and messagebox.askyesno("API anahtarı", "Anahtar alanı boş. Kayıtlı API anahtarı silinsin mi?", parent=self):
+        elif prov == "gemini" and self.stored_key and messagebox.askyesno("API anahtarı", "Anahtar alanı boş. Kayıtlı API anahtarı silinsin mi?", parent=self):
             S.delete_api_key()
         env = os.environ.get("GEMINI_API_KEY", "")
         if env and env != self.key.get().strip():
@@ -1292,6 +1473,8 @@ class PageEditor(tk.Toplevel):
             ("＋ Yeni kutu çiz", self.arm_new),
             ("🗑 Seçili kutuyu sil", self.delete),
             ("↻ Seçili kutuyu yeniden çevir", self.retranslate_sel),
+            ("🤖 Bu sayfayı denetle ve düzelt", self.visual_qa_page),
+            ("🎯 Sorunu yaz, sadece onu düzelt", self.targeted_fix_page),
             ("⟳ Sayfayı yeniden tara ve çevir", self.reanalyze),
             ("📑 PDF'i güncelle", self.make_pdf),
         ]:
@@ -1638,9 +1821,9 @@ class PageEditor(tk.Toplevel):
             return
         if self.sel is None:
             return self.info.config(text="Önce bir kutu seçin.")
-        key = S.get_api_key()
-        if not key:
-            return messagebox.showwarning("API", "API anahtarı yok.", parent=self)
+        ok_tr, key = _translation_ready(self.cfg, self)
+        if not ok_tr:
+            return
         self.commit_fields()
         r = self.an["regions"][self.sel]
         if not r.get("src", "").strip():
@@ -1648,11 +1831,12 @@ class PageEditor(tk.Toplevel):
         target, k = self.idx, self.sel
         reg = dict(r, tr="", skip=False)
         ctx = self._ctx(target)
+        pname = "Antigravity" if self.cfg.get("provider", "antigravity") == "antigravity" else "Gemini"
 
         def job():
             _, miss, _ = self._pipeline(key).translate_regions([(target, [reg])], ctx)
             if miss:
-                raise RuntimeError("Gemini bu metni çevirmedi; tekrar deneyin.")
+                raise RuntimeError(f"{pname} bu metni çevirmedi; tekrar deneyin.")
             return reg["tr"], reg["skip"]
 
         def done(res):
@@ -1664,15 +1848,15 @@ class PageEditor(tk.Toplevel):
             self.sel = k
             self.fill()
             self.apply()
-        self._run(job, done, "Gemini çeviriyor…")
+        self._run(job, done, f"{pname} çeviriyor…")
 
     def reanalyze(self):
         """Sayfayı yerel OCR ile baştan tarar ve metinlerini çevirir."""
         if self.rendering:
             return
-        key = S.get_api_key()
-        if not key:
-            return messagebox.showwarning("API", "API anahtarı yok.", parent=self)
+        ok_tr, key = _translation_ready(self.cfg, self)
+        if not ok_tr:
+            return
         if not messagebox.askyesno("Onay", "Sayfa baştan taranıp çevrilecek; bu sayfadaki elle yaptığınız düzeltmeler kaybolur. Devam?", parent=self):
             return
         target, orig, cfg = self.idx, self.orig, self.cfg
@@ -1703,6 +1887,69 @@ class PageEditor(tk.Toplevel):
                                   + (f", {miss} çevrilemedi" if miss else "") + ").")
         self._run(job, done, "Sayfa taranıyor ve çevriliyor…")
 
+    def targeted_fix_page(self):
+        """Bu sayfa için kullanıcının yazdığı soruna Antigravity yalnızca o soruna bakarak çözüm getirir."""
+        if self.rendering or not hasattr(self, "orig") or not hasattr(self, "out"):
+            return
+        problem = simpledialog.askstring(
+            "Sorunu yaz",
+            f"Sayfa {self.idx + 1} üzerindeki sorunu yazın (Antigravity yalnızca buna bakacak):",
+            parent=self,
+        )
+        if problem and problem.strip():
+            self.visual_qa_page(focus=problem.strip())
+
+    def visual_qa_page(self, focus=None):
+        """Mevcut sayfayı orijinaliyle Antigravity üzerinden karşılaştırır; hata varsa düzeltip yeniden çizer.
+        focus verilirse yalnızca kullanıcının yazdığı soruna bakılır."""
+        if self.rendering or not hasattr(self, "orig") or not hasattr(self, "out"):
+            return
+        if not S.find_agy_bin(self.cfg.get("agy_path", "")):
+            return messagebox.showwarning(
+                "Antigravity CLI",
+                "Görsel denetim için Antigravity CLI (agy) kurulu olmalıdır.",
+                parent=self,
+            )
+        self.commit_fields()
+        target, orig, cur_out, cfg = self.idx, self.orig, self.out, self.cfg
+        an_copy = json.loads(json.dumps(self.an, ensure_ascii=False))
+        glossary = [(a, b) for a, b, _ in self.p.glossary()]
+        rounds = int(cfg.get("visual_qa_rounds", 1) or 1)
+        jpath, ipath = self.jpath(target), self.wd / f"p{target:04d}.jpg"
+
+        def job():
+            from .agent_qa import AntigravityVisualQA
+            qa = AntigravityVisualQA(cfg)
+            out, n_ch, notes = qa.review_and_fix_page(
+                orig, cur_out, an_copy, target + 1, glossary=glossary, max_rounds=rounds, focus=focus
+            )
+            if n_ch > 0:
+                pipeline.save_json(jpath, an_copy)
+                pipeline.save_jpg(ipath, out, int(cfg.get("jpeg_quality", 90)))
+            return an_copy, out, n_ch, notes
+
+        def done(res):
+            an_new, out_new, n_ch, notes = res
+            if self.idx == target:
+                if n_ch > 0:
+                    self.an, self.out, self.sel = an_new, out_new, None
+                    self._img_key = None
+                    self._snap = self._state()
+                    self.fill()
+                    self.redraw()
+            if n_ch > 0:
+                self.info.config(text=f"Sayfa {target + 1}: {n_ch} düzeltme uygulandı.")
+                messagebox.showinfo(
+                    "Görsel Denetim Tamamlandı",
+                    f"Sayfa {target + 1} üzerinde {n_ch} düzeltme yapıldı:\n\n" + "\n".join(f"• {x}" for x in notes[:15]),
+                    parent=self,
+                )
+            else:
+                msg = notes[0] if notes else "Sorun bulunmadı."
+                self.info.config(text=f"Sayfa {target + 1}: {msg}")
+        self._run(job, done, "Antigravity yazdığınız soruna bakıyor…" if focus
+                  else "Antigravity sayfayı orijinalle karşılaştırıyor…")
+
     def make_pdf(self):
         if self.rendering:
             return
@@ -1712,6 +1959,115 @@ class PageEditor(tk.Toplevel):
         p, cid, cfg = self.p, self.ch["id"], self.cfg
         self._run(lambda: export.export_all(p, p.chapter(cid), cfg),
                   lambda out: self.info.config(text=f"PDF güncellendi: {out.name}"), "PDF hazırlanıyor…")
+
+
+class TargetedFixDialog(tk.Toplevel):
+    """Sayfa numarası ve sorunu yazdığınız panel. Antigravity tüm bölümü değil, yalnızca bu sayfalara ve
+    yazdığınız soruna bakar; yalnızca o sayfalar yeniden çizilir."""
+    def __init__(self, view, project, ch):
+        super().__init__(view)
+        self.view, self.p, self.ch = view, project, ch
+        self.n = int(ch["n_pages"])
+        self.title(f"Sayfa ve Sorun — {ch['name']}")
+        self.geometry("720x560")
+        self.items = []
+
+        wrap = ttk.Frame(self, padding=(20, 16))
+        wrap.pack(fill="both", expand=True)
+        ttk.Label(wrap, text="🎯 Sayfa ve sorun söyle", style="H2.TLabel").pack(anchor="w")
+        ttk.Label(wrap, text="Sayfa numarasını ve gördüğünüz sorunu yazın. Antigravity yalnızca o sayfaya ve o soruna "
+                             "bakar, düzeltir ve sadece o sayfayı yeniden çizer. Birden fazla sayfa/sorun ekleyebilirsiniz.",
+                  style="Muted.TLabel", wraplength=670, justify="left").pack(anchor="w", pady=(2, 12))
+
+        ecard = ttk.Frame(wrap, style="Card.TFrame", padding=(12, 10))
+        ecard.pack(fill="x")
+        prow = ttk.Frame(ecard, style="Card.TFrame")
+        prow.pack(fill="x")
+        ttk.Label(prow, text=f"Sayfa (1–{self.n}):", background=_SURF).pack(side="left")
+        self.page = tk.StringVar(value="1")
+        sp = ttk.Spinbox(prow, from_=1, to=max(1, self.n), textvariable=self.page, width=6)
+        sp.pack(side="left", padx=(8, 0))
+        ttk.Label(ecard, text="Sorun (ör: “sağ üstteki balonda İngilizce harfler kalmış”, “yazı balondan taşıyor”, "
+                              "“‘Ne yapıyorsun’ yerine ‘Napıyorsun’ yazsın”):",
+                  style="Small.TLabel", background=_SURF, wraplength=660, justify="left").pack(anchor="w", pady=(8, 2))
+        self.txt = tk.Text(ecard, height=4, wrap="word")
+        self.txt.pack(fill="x")
+        brow = ttk.Frame(ecard, style="Card.TFrame")
+        brow.pack(fill="x", pady=(8, 0))
+        ttk.Button(brow, text="＋ Listeye ekle", command=self.add).pack(side="left")
+        ttk.Label(brow, text="(Tek sorun varsa eklemeden direkt Düzelt'e basabilirsiniz.)",
+                  style="Small.TLabel", background=_SURF).pack(side="left", padx=(10, 0))
+
+        lcard = ttk.Frame(wrap, style="Card.TFrame", padding=1)
+        lcard.pack(fill="both", expand=True, pady=(12, 0))
+        self.tv = ttk.Treeview(lcard, columns=("s", "p"), show="headings", selectmode="extended", height=6)
+        _stripe_tree(self.tv)
+        self.tv.heading("s", text="Sayfa")
+        self.tv.heading("p", text="Sorun")
+        self.tv.column("s", width=70, anchor="center", stretch=False)
+        self.tv.column("p", width=560)
+        sb = ttk.Scrollbar(lcard, orient="vertical", command=self.tv.yview)
+        self.tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tv.pack(fill="both", expand=True)
+
+        foot = ttk.Frame(wrap)
+        foot.pack(fill="x", pady=(12, 0))
+        ttk.Button(foot, text="🗑 Seçileni çıkar", command=self.remove).pack(side="left")
+        ttk.Button(foot, text="Kapat", command=self.destroy).pack(side="right")
+        ttk.Button(foot, text="▶  Düzelt", style="Accent.TButton", command=self.run).pack(side="right", padx=(0, 8))
+
+        self.bind("<Control-Return>", lambda e: (self.add(), "break")[1])
+        self.txt.focus_set()
+
+    def _page_index(self):
+        try:
+            v = int(str(self.page.get()).strip())
+        except ValueError:
+            return None
+        if not 1 <= v <= self.n:
+            return None
+        return v - 1
+
+    def _wd_has(self, i):
+        return (self.p.work_dir(self.ch["id"]) / f"p{i:04d}.json").exists()
+
+    def add(self, quiet=False):
+        problem = self.txt.get("1.0", "end").strip()
+        if not problem:
+            if not quiet:
+                messagebox.showinfo("Bilgi", "Önce sorunu yazın.", parent=self)
+            return False
+        i = self._page_index()
+        if i is None:
+            messagebox.showwarning("Sayfa", f"Sayfa numarası 1 ile {self.n} arasında olmalı.", parent=self)
+            return False
+        if not self._wd_has(i):
+            messagebox.showwarning("Sayfa", f"Sayfa {i + 1} henüz çevrilmemiş.", parent=self)
+            return False
+        self.items.append((i, problem))
+        tag = "even" if len(self.items) % 2 else "odd"
+        self.tv.insert("", "end", iid=str(len(self.items) - 1), tags=(tag,), values=(i + 1, problem.replace("\n", " ")))
+        self.txt.delete("1.0", "end")
+        return True
+
+    def remove(self):
+        drop = {int(s) for s in self.tv.selection()}
+        self.items = [it for k, it in enumerate(self.items) if k not in drop]
+        self.tv.delete(*self.tv.get_children())
+        for k, (i, t) in enumerate(self.items):
+            self.tv.insert("", "end", iid=str(k), tags=("even" if k % 2 == 0 else "odd",), values=(i + 1, t.replace("\n", " ")))
+
+    def run(self):
+        if self.txt.get("1.0", "end").strip() and not self.add():
+            return
+        if not self.items:
+            return messagebox.showinfo("Bilgi", "Sayfa numarası ve sorunu yazın.", parent=self)
+        items = list(self.items)
+        pages = sorted({i + 1 for i, _ in items})
+        self.view.log(f"Hedefli düzeltme: {len(items)} sorun, sayfa(lar): {', '.join(map(str, pages))}")
+        self.destroy()
+        self.view.run_targeted_fix(self.ch["id"], items)
 
 
 class ProofreadDialog(tk.Toplevel):

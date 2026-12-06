@@ -32,5 +32,19 @@ REM modelleri ilk OCR'da bir kez indirilir. Kurulamazsa eski RapidOCR ile devam 
 if not exist ".venv\kurulum_v4.txt" (
   ".venv\Scripts\python.exe" -m pip install "rapidocr==3.10.0" && echo ok> ".venv\kurulum_v4.txt" || echo [UYARI] Yeni RapidOCR kurulamadi; eski surum kullanilacak.
 )
+REM v5: DirectML + guncel cok cekirdekli ONNX calisma zamani
+if not exist ".venv\kurulum_v5.txt" (
+  ".venv\Scripts\python.exe" -m pip install --upgrade onnxruntime-directml && echo ok> ".venv\kurulum_v5.txt" || echo ok> ".venv\kurulum_v5.txt"
+)
+REM v6: RapidOCR duz "onnxruntime" paketini de kuruyor; ikisi ayni klasoru paylastigi icin biri digerinin
+REM dosyalarini ezer ve GPU (DirectML) sessizce kaybolabilir. Duz paket kaldirilip DirectML yeniden yazilir.
+REM Once DirectML indirilir (internet yoksa hicbir sey kaldirilmaz), sonra duz paket kaldirilir.
+if not exist ".venv\kurulum_v6.txt" (
+  ".venv\Scripts\python.exe" -m pip install --force-reinstall --no-deps "onnxruntime-directml>=1.17,<1.25" && (
+    ".venv\Scripts\python.exe" -m pip uninstall -y onnxruntime
+    ".venv\Scripts\python.exe" -m pip install --force-reinstall --no-deps "onnxruntime-directml>=1.17,<1.25" && echo ok> ".venv\kurulum_v6.txt"
+  )
+  ".venv\Scripts\python.exe" -c "import onnxruntime" 2>nul || ".venv\Scripts\python.exe" -m pip install "onnxruntime-directml>=1.17,<1.25"
+)
 ".venv\Scripts\python.exe" main.py
 pause

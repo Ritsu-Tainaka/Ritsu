@@ -49,6 +49,11 @@ class Project:
             status TEXT DEFAULT 'bekliyor', done INT DEFAULT 0, failed INT DEFAULT 0, out_pdf TEXT);
         CREATE TABLE IF NOT EXISTS glossary(src TEXT PRIMARY KEY, tr TEXT, auto INT DEFAULT 0);
         """)
+        # eski projeler: Antigravity denetim bilgisi sütunu (0 = denetlenmedi, aksi halde denetim zamanı)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(chapters)")}
+        if "qa_at" not in cols:
+            self.db.execute("ALTER TABLE chapters ADD COLUMN qa_at INT DEFAULT 0")
+            self.db.commit()
         (self.path / "work").mkdir(exist_ok=True)
         (self.path / "out").mkdir(exist_ok=True)
 
@@ -73,7 +78,7 @@ class Project:
             r = self.db.execute("SELECT id, sig FROM chapters WHERE src=?", (src,)).fetchone()
             if r:  # manuel düzeltme ve durum korunur; kaynak değiştiyse durum ve çeviri önbelleği sıfırlanır
                 changed = r["sig"] != sig
-                reset = ", status='bekliyor', done=0, failed=0, out_pdf=NULL" if changed else ""
+                reset = ", status='bekliyor', done=0, failed=0, out_pdf=NULL, qa_at=0" if changed else ""
                 if changed:   # eski kaynağın çevrilmiş sayfaları yeni kaynakla karışmasın
                     shutil.rmtree(self.path / "work" / str(r["id"]), ignore_errors=True)
                 self.db.execute(f"UPDATE chapters SET kind=?,name=?,auto_num=?,conf=?,n_pages=?,sig=?{reset} WHERE id=?",

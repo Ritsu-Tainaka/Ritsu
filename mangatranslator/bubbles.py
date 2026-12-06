@@ -2,7 +2,7 @@
 import cv2
 import numpy as np
 
-VERSION = 18
+VERSION = 19
 
 
 def _shape(comp, x, y, w, h, boxes):
@@ -83,6 +83,49 @@ def _split_leaky(comp, k, boxes, x, y):
     return [(lab == j).astype(np.uint8) for j in range(1, n) if inbox[j] < 0.6 * st[j][4]]
 
 
+def _join_cut(pcs, comp, boxes, x, y):
+    """Balonu boydan boya geçen ve kenar çizgisine değen bir yazı satırı ("WORKED") beyaz alanı dar
+    boğazlara böler; açma işlemi balonu o satırdan ikiye keser, üst kısım bir balon, alt kısım başka
+    bir balon sayılır ve satır ikisinin de dışında kalıp silinmez. Aynı yazı kutusunun içinden geçen
+    kesikle ayrılmış iki parça, birleşimleri yazı kutusuna göre küçük ve düzgün (dolu, dışbükeye yakın)
+    bir şekil veriyorsa tek balon sayılır. Dikenli balonun dış zeminden ayrılması bozulmaz: dış zemin
+    yazı kutusuna göre çok büyük olduğundan birleşim reddedilir."""
+    if len(pcs) < 2 or not boxes:
+        return pcs
+    h, w = comp.shape
+    for bx0, by0, bx1, by1 in boxes:
+        lx0, ly0 = int(max(0, bx0 - x)), int(max(0, by0 - y))
+        lx1, ly1 = int(min(w, bx1 - x)), int(min(h, by1 - y))
+        if lx1 - lx0 < 4 or ly1 - ly0 < 4:
+            continue
+        barea = float((bx1 - bx0) * (by1 - by0))
+        hits = [j for j, p in enumerate(pcs) if p[ly0:ly1, lx0:lx1].sum() >= 0.05 * barea]
+        if len(hits) != 2:
+            continue
+        a, b = pcs[hits[0]], pcs[hits[1]]
+        if a.sum() + b.sum() > 6 * barea:
+            continue
+        u = (a | b).astype(np.uint8)
+        cnts, _ = cv2.findContours(u, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        hm = np.zeros_like(u)
+        cv2.drawContours(hm, [cv2.convexHull(np.vstack(cnts))], -1, 1, -1)
+        # kesik yalnızca yazı kutusunun içinden geçmeli: kutu dışında iki parçayı ayıran geniş boşluk olmamalı
+        gap = hm & (1 - u)
+        gap[ly0:ly1, lx0:lx1] = 0
+        if gap.sum() > 0.15 * barea:
+            continue
+        u[ly0:ly1, lx0:lx1] |= hm[ly0:ly1, lx0:lx1]
+        cnts, _ = cv2.findContours(u, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        c = max(cnts, key=cv2.contourArea)
+        fill = np.zeros_like(u)
+        cv2.drawContours(fill, [c], -1, 1, -1)
+        hull = cv2.contourArea(cv2.convexHull(c))
+        if not hull or fill.sum() / hull < 0.85 or fill.sum() < 0.95 * (a.sum() + b.sum()):
+            continue
+        pcs = [p for j, p in enumerate(pcs) if j not in hits] + [fill]
+    return pcs
+
+
 def _find_opencv_fallback(rgb, white_thr=200, boxes=()):
     g = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     H, W = g.shape
@@ -102,9 +145,12 @@ def _find_opencv_fallback(rgb, white_thr=200, boxes=()):
         b = _shape(comp, x, y, w, h, boxes)
         # Dar boğazla birbirine bağlı alanlar (sızıntılı dikenli balon + dış zemin) ayrı balon sayılır
         pieces = []
-        for pc in _split_leaky(comp, k, boxes, x, y):
-            if pc.sum() < page * 0.0006:
-                continue
+        raw = [pc for pc in _split_leaky(comp, k, boxes, x, y) if pc.sum() >= page * 0.0006]
+        try:
+            raw = _join_cut(raw, comp, boxes, x, y)
+        except Exception:
+            pass
+        for pc in raw:
             px, py, pw, ph = cv2.boundingRect(pc)
             sub = pc[py:py + ph, px:px + pw]
             pb = _shape(np.ascontiguousarray(sub), x + px, y + py, pw, ph, boxes)
